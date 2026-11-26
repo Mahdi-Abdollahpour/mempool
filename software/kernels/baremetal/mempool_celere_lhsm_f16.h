@@ -34,9 +34,7 @@ typedef struct {
   uint32_t d_head;    // head width
 } lhsm_args_t;
 
-
-// VFEXP, off by default: the softmax takes exp from vfexp.h (exp of each fp16
-// lane) instead of 2^n times a cubic. The constants below are for the cubic
+// The constants below are for the cubic approximation
 #define LHSM_LOG2E 0x3FB8AA3B // 1.44269504
 #define LHSM_TMIN 0xC2C80000  // -100: lower t, 2^t is far below any weight
 // 2^f, |f| <= 1/2, is the cubic c0 + c1 f + c2 f^2 + c3 f^3.
@@ -45,11 +43,6 @@ typedef struct {
 #define LHSM_C 0x4190FDD5 // 18.1239414
 
 #define LHSM_DEAD (-1.0e30f)
-
-// 1 (the default); 0: the plain loops
-#ifndef LHSM_PIPELINED
-#define LHSM_PIPELINED 1
-#endif
 
 // fp16 to fp32 
 static inline float lhsm_f32(const __fp16 *h) {
@@ -61,8 +54,7 @@ static inline float lhsm_f32(const __fp16 *h) {
 
 
 
-// one hub query: its 14 logits, then their softmax, stored at o as 7 fp16 pairs
-// (the words of q and the keys from w0 to the end, then from 0 to w0)
+// one hub query: its 14 logits, then their softmax, stored at o as 7 words (fp16 pairs)
 static inline __attribute__((always_inline)) void
 lhsm_hub_weights(const __fp16 *q, const __fp16 *k, int32_t step,
                  const __fp16 *ks, const __fp16 *kl, uint32_t d, uint32_t w0,
@@ -82,7 +74,6 @@ lhsm_hub_weights(const __fp16 *q, const __fp16 *k, int32_t step,
   float s11 = (n_live > 11) ? gs : LHSM_DEAD;
   float s12 = g1, s13 = g2;
 
-#if LHSM_PIPELINED
   // two passes of 7 logits, spans 0 to 6, then spans 7 to 11, S and L: each
   // key has its own register, loaded a step before its use
 
@@ -249,59 +240,6 @@ lhsm_hub_weights(const __fp16 *q, const __fp16 *k, int32_t step,
         : [step] "r"(step), [back] "r"(back_b), [end] "r"(end)
         : "x5", "x6", "x7", "x28", "x29", "x30", "x31", "memory");
   }
-#else
-  // one pass over the 14 logits
-  // after span 11: back to span 0, + one word 
-  int32_t back = 4 - 11 * step;
-  // words w0 to the end, then 0 to w0
-#pragma clang loop unroll(disable)
-  for (uint32_t a = w0, b = d / 2; a != b; b = a, a = 0) {
-    const __fp16 *qp = q + 2 * a, *ka = k + 2 * a;
-    const __fp16 *ksa = ks + 2 * a, *kla = kl + 2 * a;
-    // where the part ends in q
-    const __fp16 *const end = q + 2 * b;
-    asm volatile( // logits
-        ".balign 32;"
-        "1:"
-        "p.lw x5, 4(%[q]!);"        // q
-        "p.lw x7, %[step](%[k]!);"  // span 0
-        "p.lw x28, %[step](%[k]!);" // span 1
-        "p.lw x29, %[step](%[k]!);" // span 2
-        "p.lw x30, %[step](%[k]!);" // span 3
-        "p.lw x31, %[step](%[k]!);" // span 4
-        "vfdotpex.s.h %[s0], x5, x7;"
-        "p.lw x7, %[step](%[k]!);" // span 5
-        "vfdotpex.s.h %[s1], x5, x28;"
-        "p.lw x28, %[step](%[k]!);" // span 6
-        "vfdotpex.s.h %[s2], x5, x29;"
-        "p.lw x29, %[step](%[k]!);" // span 7
-        "vfdotpex.s.h %[s3], x5, x30;"
-        "p.lw x30, %[step](%[k]!);" // span 8
-        "vfdotpex.s.h %[s4], x5, x31;"
-        "p.lw x31, %[step](%[k]!);" // span 9
-        "vfdotpex.s.h %[s5], x5, x7;"
-        "p.lw x7, %[step](%[k]!);" // span 10
-        "vfdotpex.s.h %[s6], x5, x28;"
-        "p.lw x28, %[back](%[k]!);" // span 11, then back to span 0
-        "vfdotpex.s.h %[s7], x5, x29;"
-        "p.lw x29, 4(%[ks]!);" // S
-        "vfdotpex.s.h %[s8], x5, x30;"
-        "p.lw x30, 4(%[kl]!);" // L
-        "vfdotpex.s.h %[s9], x5, x31;"
-        "vfdotpex.s.h %[s10], x5, x7;"
-        "vfdotpex.s.h %[s11], x5, x28;"
-        "vfdotpex.s.h %[s12], x5, x29;"
-        "vfdotpex.s.h %[s13], x5, x30;"
-        "bne %[q], %[end], 1b;"
-        : [s0] "+&r"(s0), [s1] "+&r"(s1), [s2] "+&r"(s2), [s3] "+&r"(s3),
-          [s4] "+&r"(s4), [s5] "+&r"(s5), [s6] "+&r"(s6), [s7] "+&r"(s7),
-          [s8] "+&r"(s8), [s9] "+&r"(s9), [s10] "+&r"(s10), [s11] "+&r"(s11),
-          [s12] "+&r"(s12), [s13] "+&r"(s13), [q] "+&r"(qp), [k] "+&r"(ka),
-          [ks] "+&r"(ksa), [kl] "+&r"(kla)
-        : [step] "r"(step), [back] "r"(back), [end] "r"(end)
-        : "x5", "x7", "x28", "x29", "x30", "x31", "memory");
-  }
-#endif
 
   
   uint32_t u0, u1, u2, u3, u4, u5;
@@ -651,7 +589,7 @@ lhsm_hub_weights(const __fp16 *q, const __fp16 *k, int32_t step,
 #endif
 }
 
-// 4 span queries
+// do 4 span queries 3 logits each
 static inline __attribute__((always_inline)) void
 lhsm_span_weights(const __fp16 *p, int32_t dm, int32_t step, const __fp16 *ks,
                   const __fp16 *kl, uint32_t d, uint32_t w0, float g0, float g1,
@@ -667,7 +605,6 @@ lhsm_span_weights(const __fp16 *p, int32_t dm, int32_t step, const __fp16 *ks,
 #pragma clang loop unroll(disable)
   for (uint32_t a = w0, b = d / 2; a != b; b = a, a = 0) {
     const __fp16 *pa = p + 2 * a, *ksa = ks + 2 * a, *kla = kl + 2 * a;
-#if LHSM_PIPELINED
     // the loop leaves pa at the q of row 2, word b (two rows on: step is in
     // bytes)
     const __fp16 *const end = p + step + 2 * b;
@@ -710,42 +647,6 @@ lhsm_span_weights(const __fp16 *p, int32_t dm, int32_t step, const __fp16 *ks,
           [p] "+&r"(pa), [ks] "+&r"(ksa), [kl] "+&r"(kla)
         : [dm] "r"(dm), [nx] "r"(nx), [back] "r"(back), [end] "r"(end)
         : "x5", "x6", "x7", "x28", "x29", "x30", "memory");
-#else
-    // where the part ends in the q of row 0
-    const __fp16 *const end = p + 2 * b;
-
-    asm volatile(
-        "1:"
-        "p.lw x5, 4(%[ks]!);"     // S
-        "p.lw x6, 4(%[kl]!);"     // L
-        "p.lw x7, %[dm](%[p]!);"  // q, row 0
-        "p.lw x28, %[nx](%[p]!);" // k, row 0
-        "p.lw x29, %[dm](%[p]!);" // q, row 1
-        "p.lw x30, %[nx](%[p]!);" // k, row 1
-        "p.lw x31, %[dm](%[p]!);" // q, row 2
-        "vfdotpex.s.h %[s1], x7, x5;"
-        "vfdotpex.s.h %[s2], x7, x6;"
-        "vfdotpex.s.h %[s0], x7, x28;"
-        "p.lw x7, %[nx](%[p]!);"  // k, row 2
-        "p.lw x28, %[dm](%[p]!);" // q, row 3
-        "vfdotpex.s.h %[s4], x29, x5;"
-        "vfdotpex.s.h %[s5], x29, x6;"
-        "vfdotpex.s.h %[s3], x29, x30;"
-        "p.lw x29, %[back](%[p]!);" // k, row 3, then back to row 0
-        "vfdotpex.s.h %[s7], x31, x5;"
-        "vfdotpex.s.h %[s8], x31, x6;"
-        "vfdotpex.s.h %[s6], x31, x7;"
-        "vfdotpex.s.h %[s10], x28, x5;"
-        "vfdotpex.s.h %[s11], x28, x6;"
-        "vfdotpex.s.h %[s9], x28, x29;"
-        "bne %[p], %[end], 1b;"
-        : [s0] "+&r"(s0), [s1] "+&r"(s1), [s2] "+&r"(s2), [s3] "+&r"(s3),
-          [s4] "+&r"(s4), [s5] "+&r"(s5), [s6] "+&r"(s6), [s7] "+&r"(s7),
-          [s8] "+&r"(s8), [s9] "+&r"(s9), [s10] "+&r"(s10), [s11] "+&r"(s11),
-          [p] "+&r"(pa), [ks] "+&r"(ksa), [kl] "+&r"(kla)
-        : [dm] "r"(dm), [nx] "r"(nx), [back] "r"(back), [end] "r"(end)
-        : "x5", "x6", "x7", "x28", "x29", "x30", "x31", "memory");
-#endif
   }
   // scratch registers of the softmax
   uint32_t u0, u1, u2, u3, u4, u5;
@@ -1207,9 +1108,8 @@ lhsm_hub_row(const lhsm_args_t *a, const __fp16 *lpr, uint32_t r,
                    (uint16_t *)(a->a_hub + r * (win + 2)));
 }
 
-// ==== the kernel ==========================================================
 
-// Always inlined: with a static const a, every field is a
+// Always inlined: with a static const a so every field is a
 // constant in the code, and nothing is loaded from the struct (in L2)
 static inline __attribute__((always_inline)) void
 celere_lhsm_f16(const lhsm_args_t *a, uint32_t core_id,
