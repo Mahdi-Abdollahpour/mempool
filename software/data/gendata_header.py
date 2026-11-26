@@ -265,6 +265,7 @@ if __name__ == '__main__':
         "celere_lhsm_f16": {"func": datalib_nn.generate_fcelere_lhsm},
         "celere_wterm_f16": {"func": datalib_nn.generate_fcelere_wterm},
         "celere_fill_f16": {"func": datalib_nn.generate_fcelere_fill},
+        "celere_gsm_f16": {"func": datalib_nn.generate_fcelere_gsm},
         "repeat_f16": {"func": datalib_nn.generate_frepeat},
         "transpose_f16": {"func": datalib_nn.generate_ftranspose},
         "ofdm_f16": {"func": datalib.generate_fofdm},

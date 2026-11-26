@@ -750,13 +750,11 @@ def generate_ftranspose(my_type=np.float32, defines={}):
 
 # CELERE-Spectral's local pass: celere_lhsm_f16.
 def generate_fcelere_lhsm(my_type=np.float16, defines={}):
-    """Inputs and golden of celere_lhsm_f16, two calls as the
-    celere_spectral app makes them on one lane:
+    """ two calls as the celere_spectral app:
 
-      call 1, attention stage 1: two hub queries (S and L), and every local
-              probe is one constant row (l2_probe, steps 0);
-      call 2, attention stage 2: the summary is the only hub query, and each
-              window has its own local probe, read from the matrix.
+      call 1, attention stage 1: two hub queries (S and L)
+      call 2, attention stage 2: S and L are still hub keys, but S is the
+              only hub query
     """
     L = defines['lhsm_LINES']
     H = defines['lhsm_HEADS']
@@ -897,11 +895,9 @@ def generate_fcelere_lhsm(my_type=np.float16, defines={}):
     return [a.astype(my_type) for a in inputs] + out, defines
 
 
-# CELERE-Spectral's window term: celere_wterm_f16.
+# CELERE window term: celere_wterm_f16.
 def generate_fcelere_wterm(my_type=np.float16, defines={}):
     """y[e][r] += ys[e][r // win][r % span] on one lane of the Doppler head
-    (_add_window_term in celere_spectral.py). l2_h is [y | ys], as h in the
-    app;
     """
     E = defines['wterm_EL']
     P = defines['wterm_PRB']
@@ -926,13 +922,9 @@ def generate_fcelere_wterm(my_type=np.float16, defines={}):
     return [h.astype(my_type), h_gold.astype(my_type)], defines
 
 
-# CELERE-Spectral's fills of a GEMM output: celere_fill_f16.
+# CELERE fills of a GEMM output: celere_fill_f16.
 def generate_fcelere_fill(my_type=np.float16, defines={}):
-    """The fills of a GEMM output before its job, which adds onto them. l2_b is
-    [pad | dst | row], dst at fill_OFF values from a row of banks, as the OUT
-    buffers of the Doppler head: dst[i] = row[i % fill_W] on fill_ROWS rows.
-    l2_h is [y | ys], as h in the app: y[e][r] = ys[e][r // win][r % span], the
-    window term of _add_window_term in celere_spectral.py, on one lane;
+    """The bias fills of celere
     """
     W = defines['fill_W']
     R = defines['fill_ROWS']
@@ -962,11 +954,90 @@ def generate_fcelere_fill(my_type=np.float16, defines={}):
             h_gold.astype(my_type)], defines
 
 
+# CELERE global softmax: celere_gsm_f16.
+def generate_fcelere_gsm(my_type=np.float16, defines={}):
+    """Logits and golden of celere_gsm_f16: the two calls:
+
+      call 1, att stage 1
+      call 2, att stage 2
+    """
+    NS = -(-defines['gsm_PRB'] // defines['gsm_SPAN_PRBS'])
+    W = defines['gsm_WIN']
+    NW = -(-NS // W)
+    LG = NS + NW
+    TE = defines['gsm_TE_PAIR']
+    KP = -(-LG // 4) * 4
+    QR1 = -(-LG // TE) * TE
+    QR2 = -(-NS // TE) * TE
+    PAIRS = defines['gsm_LINES'] * defines['gsm_HEADS']
+    POISON, MASKED = 30000, -1
+    defines.update(gsm_SPANS=NS, gsm_NWIN=NW, gsm_PAIRS=PAIRS, gsm_KP=KP,
+                   gsm_QR1=QR1, gsm_QR2=QR2, gsm_N1=PAIRS * QR1 * KP,
+                   gsm_N2=PAIRS * QR2 * KP, gsm_POISON=POISON,
+                   gsm_MASKED=MASKED)
+
+    # keep the golden and the kernel working on identical numbers    
+    def text16(v):
+        # the fp16 value of the 4 decimals print_array writes
+        t = np.array([float('%+.4f' % x) for x in np.ravel(v)]).astype(
+            np.float16)
+        assert np.array_equal(np.array([float('%+.4f' % x) for x in t])
+                              .astype(np.float16), t), \
+            "print round trip is not stable"
+        return t.astype(np.float64).reshape(np.shape(v))
+
+    # a query reads its k_guard
+    # nearest spans and the probe of its own window
+    SP = defines['gsm_SPAN_PRBS']
+    k_guard = -(-defines['gsm_TRAIN_PRBS'] // SP)
+    pos_slot = ((np.arange(NW * W) + 0.5) * SP).astype(np.float32)
+    n_real = np.minimum(W, np.maximum(0, NS - np.arange(NW) * W))
+    w_real = (np.arange(W)[None, :] < n_real[:, None]).astype(np.float32)
+    pos_p = ((w_real * pos_slot.reshape(NW, W)).sum(-1)
+             / np.maximum(w_real.sum(-1), 1.0)).astype(np.float32)
+    window = np.concatenate([np.arange(NS) // W, np.arange(NW)])
+    mask = (np.arange(LG) < NS)[None, :] | (window[:, None] == window[None, :])
+    if k_guard < NS:
+        pos = np.concatenate([pos_slot[:NS], pos_p])
+        d = np.abs(pos[:, None] - pos[None, :NS])
+        order = np.argsort(d, axis=1, kind="stable")[:, :k_guard]
+        near = np.zeros(d.shape, bool)
+        np.put_along_axis(near, order, True, axis=1)
+        mask[:, :NS] &= near
+    rng = np.random.default_rng(2411)   # a fixed seed: the same header
+    out = []
+    for QR, n_q in ((QR1, LG), (QR2, NS)):
+        s = np.full((PAIRS, QR, KP), float(POISON))
+        a = np.full((PAIRS, QR, KP), float(MASKED))
+        for p in range(PAIRS):
+            for r in range(n_q):
+                keys = np.flatnonzero(mask[r])
+                n = keys.size
+                style = rng.integers(6)
+                if style == 0:
+                    x = rng.normal(0.0, 0.5, n)
+                elif style == 1:
+                    x = rng.normal(0.0, 3.0, n)
+                elif style == 2:          # one key far above: t below -100
+                    x = rng.normal(0.0, 1.0, n)
+                    x[rng.integers(n)] += 150.0
+                elif style == 3:          # all equal
+                    x = np.full(n, rng.normal(0.0, 4.0))
+                elif style == 4:          # spread wide
+                    x = rng.uniform(-60.0, 60.0, n)
+                else:                     # around a large value
+                    x = rng.normal(0.0, 2.0, n) + rng.choice([-1e3, 1e3])
+                x = text16(x)
+                e = np.exp(x - np.max(x))
+                s[p, r, keys] = x
+                a[p, r, keys] = e / np.sum(e)
+        out += [text16(s), text16(a)]
+    return [v.ravel().astype(my_type) for v in out], defines
+
+
 # Blocks repeated: repeat_f16.
 def generate_frepeat(my_type=np.float16, defines={}):
-    """Case k repeats each of its rk_N blocks of rk_LEN values rk_REPS times in
-    a row, np.repeat on axis 0.
-    l2_buf holds every case as [dst | src], case 1's dst r1_OFF
+    """different cases for test of repeat_f16
     """
     rng = np.random.default_rng(2611)
     pos = defines['r1_OFF']
