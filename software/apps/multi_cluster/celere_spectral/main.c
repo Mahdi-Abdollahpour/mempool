@@ -16,7 +16,6 @@
 #include "builtins_v2.h"
 #include "baremetal/mempool_redmule_f16.h"
 #include "baremetal/mempool_matmul_f16.h"
-#include "baremetal/mempool_softmax_f16.h"
 #include "baremetal/mempool_layernorm_f16.h"
 #include "baremetal/mempool_gelu_f16.h"
 #include "baremetal/mempool_axpy_f16.h"
@@ -395,14 +394,14 @@ _Static_assert(CE_C % CE_LINE == 0u, "a patch row is not whole 64 B lines");
 #define S5_Y_ROWS       (S5_XR_M / CE_S5_TILES)                   // PRB rows a tile of the output layer (OP table H.4)
 #define S5_Y_M          CE_RUP(S5_Y_ROWS, NUM_REDMULE_TILES)      // GEMM rows of a tile, S5_Y_ROWS padded (OP table H.4)
 #define S5_TILE_X       (S5_Y_ROWS * CE_C_HID)                    // step from one tile's rows of h to the next (OP table H.4)
+#define S5_GELU_AT(t)   ((t) == 0u ? 0u : (t) >= CE_S5_TILES ? S5_HX_N : CE_RUP((t) * S5_TILE_X, CE_BANK_ROW))   // start of GELU part t, on a row of banks: part 0 before H.4, part t + 1 under tile t (OP table H.3)
 #define S5_OUT_N        CE_RUP(S5_Y_M * CE_C_OUT, CE_LINE)        // one OUT buffer, a tile's estimate sized [S5_Y_M][CE_C_OUT] (OP table H.4)
 #define S5_NBUF         (CE_S5_DBUF ? 2u : 1u)                    // OUT buffers
 #define S5_TILE_B       (S5_Y_ROWS * CE_C_OUT * CE_BYTES)         // the real rows of a tile, what one drain sends to LPDDR (OP table H.5)
 #define S5_X            0u                                        // the head input x_in; the landing zone, with its twin at + X_ELEMS
 #define S5_H            CE_RUP(S5_X + S5_X_N, CE_BANK_ROW)        // hidden layer h [PRB rows | summary rows][CE_C_HID], on a row of banks so H.2 and H.3 stay local (OP table H.1 to H.3, read by H.4)
 #define S5_OUT          (S5_H + CE_RUP(S5_H_N, CE_LINE))          // OUT[0], with OUT[1] right after (OP table H.4, read by H.5)
-#define S5_GO           CE_RUP(S5_OUT + S5_NBUF * S5_OUT_N, CE_BANK_ROW)    // two buffers: one go word a tile from the DM core, in the tile's first bank (OP table H.4)
-#define S5_END          (CE_S5_DBUF ? S5_GO + CE_BANK_ROW : S5_OUT + S5_NBUF * S5_OUT_N)   // end of the stage 5 map
+#define S5_END          (S5_OUT + S5_NBUF * S5_OUT_N)             // end of the stage 5 map
 // W_BUF: [ W_x | W_s | W_h ]
 #define S5_W_HX         0u                                        // W_x [CE_RUN][CE_C_HID], b_x: hidden layer of the PRB rows (OP table H.1, b_x into y^s)
 #define S5_W_HS         (S5_W_HX + CE_RUP(CE_W_HX, CE_LINE))      // W_s [CE_RUN][CE_C_HID]: hidden layer of the summary rows, the window term (OP table H.1)
@@ -412,7 +411,8 @@ _Static_assert(CE_C % CE_LINE == 0u, "a patch row is not whole 64 B lines");
 #define S5_B_X          (S5_W_HX + CE_RUN * CE_C_HID)             // b_x, after W_x: y^s starts from it (OP table H.c)
 #define S5_B_H          (S5_W_HO + CE_C_HID * CE_C_OUT)           // b_h, after W_h: each OUT buffer starts from it (OP table H.c)
 // ==== the two buffers ========================================================
-enum { CE_X_ELEMS = CE_RUP(CE_MAX3(CE_MAX(S1_END, A1_END), CE_MAX(A2_END, S4_END), S5_END), CE_LINE) };
+// on a row of banks, so the twin of the landing zone starts on one, as the zone does
+enum { CE_X_ELEMS = CE_RUP(CE_MAX3(CE_MAX(S1_END, A1_END), CE_MAX(A2_END, S4_END), S5_END), CE_BANK_ROW) };
 enum { CE_X_PAR_ELEMS = CE_RUP(CE_MAX3(E_ALL_N, S4_M * CE_D_MODEL, S5_X_N), CE_LINE) };
 enum { CE_W_ELEMS = CE_RUP(CE_MAX3(CE_MAX(S1_W_END, A1_W_END), CE_MAX(A2_W_END, S4_W_END), S5_W_END),
                            CE_LINE) };
@@ -471,7 +471,6 @@ _Static_assert(A1_QR >= CE_LG && A2_QR >= CE_N_SPAN && E_KP >= CE_LG, "global pa
 
 _Static_assert(E_RS_ROWS % 2u == 0u && E_ALL_ROWS % 2u == 0u && S4_ROWS % 2u == 0u, "layernorm: M must be even");
 _Static_assert(CE_D_MODEL % 4u == 0u && E_KP % 4u == 0u, "layernorm, softmax: row length a multiple of 4");
-_Static_assert((E_PAIRS * A1_QR) % 2u == 0u && (E_PAIRS * A2_QR) % 2u == 0u, "softmax: M must be even");
 _Static_assert(E_ALL_N % 16u == 0u && E_RS_N % 16u == 0u
                && S4_BASE_N % 16u == 0u && (S4_ROWS * CE_FFN) % 16u == 0u && S5_HX_N % 16u == 0u
                && (CE_HEADS * A1_QR * E_KP) % 16u == 0u && (CE_HEADS * A2_QR * E_KP) % 16u == 0u,
@@ -495,8 +494,10 @@ _Static_assert(A1_QKV % 16u == 0u && A1_SG % 16u == 0u && A1_UG % 16u == 0u
                "1.2, 2.2, 1.12, 2.12: the fills write whole slices");
 _Static_assert(CE_X_PAR_ELEMS >= A1_WO_M * CE_D_MODEL, "1.12: the twin of z must hold the pad rows");
 _Static_assert(A1_QG % 16u == 0u && A1_KT % 16u == 0u && A1_VG % 16u == 0u
-               && A2_QG % 16u == 0u && A2_KT % 16u == 0u && A2_VG % 16u == 0u,
-               "the zero fills of Q_g, K_g^T, V_g write whole slices");
+               && A2_QG % 16u == 0u && A2_KT % 16u == 0u && A2_VG % 16u == 0u
+               && A1_AG % 16u == 0u && A2_AG % 16u == 0u
+               && (E_PAIRS * A1_QR * E_KP) % 16u == 0u && (E_PAIRS * A2_QR * E_KP) % 16u == 0u,
+               "the zero fills of Q_g, K_g^T, V_g, A_g write whole slices");
 _Static_assert(S1_TOK_M < 65536u && S5_XR_M < 65536u, "RedMulE: M, N, P below 65,536");
 _Static_assert(CE_D_QKV <= CE_GRP_COPY, "1.4: a copy of the Ll row must stay in the banks of its group");
 
@@ -505,6 +506,8 @@ _Static_assert(E_RS_N % CE_LINE == 0u && S4_Z_N % CE_LINE == 0u
                && S5_X_N % CE_LINE == 0u, "inbound shares are not whole DMA lines"); //TODO
 
 _Static_assert(S5_XR_M % CE_S5_TILES == 0u, "stage 5: the tiles must split the PRB rows evenly");
+_Static_assert(CE_RUP((CE_S5_TILES - 1u) * S5_TILE_X, CE_BANK_ROW) <= S5_HX_N, "stage 5: the GELU parts must stay in order");
+_Static_assert(NUM_CORES / NUM_REDMULE_TILES >= 2u, "stage 5: repeat_f16p_tlocal needs skip_stride >= 2");
 
 #define CE_L1_BUDGET_B  ((uint32_t)NUM_BANKS * L1_BANK_SIZE - (uint32_t)NUM_CORES * STACK_SIZE \
                          - (2u * NUM_BANKS * 4u + 2u * NUM_BANKS + 64u))
@@ -542,8 +545,12 @@ _Static_assert(N_CLUSTERS <= ARCH_NUM_CLUSTER, "the pipeline needs more clusters
 
 
 #include "baremetal/mempool_celere_lhsm_f16.h"
+#include "baremetal/mempool_celere_gsm_f16.h"
 #include "baremetal/mempool_celere_fill_f16.h"
 #include "baremetal/mempool_repeat_f16.h"
+
+_Static_assert(CE_WIN_SPANS == GSM_NEAR && CE_N_SPAN >= GSM_NEAR,
+               "1.9a, 2.9a: a query keeps the spans of one window, and the band holds them");
 
 // CE_REGION { ... } marks a benchmarck region
 // set CE_BENCH=1 
@@ -868,8 +875,10 @@ static __attribute__((noinline)) void compute_stage_1(uint32_t par, uint32_t lan
 
     CE_REGION {   // OP table F.5 TT
         // under F.1: the tokens start from b_e + t_R and b_e + t_S (already in l1 W_buff), and F.4 adds onto them
-        repeat_f16p_local(W_BUF + S1_W_TT, X_BUF + S1_Z, 1u, CE_D_MODEL, S1_XR_ROWS, cid);
-        repeat_f16p_local(W_BUF + S1_W_TT + CE_D_MODEL, X_BUF + S1_ZS, 1u, CE_D_MODEL, S1_TOK_M - S1_XR_ROWS, cid);
+        // the DM core sits out, busy with F.1
+        repeat_f16p_tlocal(W_BUF + S1_W_TT, X_BUF + S1_Z, 1u, CE_D_MODEL, S1_XR_ROWS, cid, NUM_CORES, NUM_CORES - 1u);
+        repeat_f16p_tlocal(W_BUF + S1_W_TT + CE_D_MODEL, X_BUF + S1_ZS, 1u, CE_D_MODEL, S1_TOK_M - S1_XR_ROWS, cid,
+                           NUM_CORES, NUM_CORES - 1u);
     }
     flex_intra_cluster_sync();   // the other cores waits for the input
 
@@ -945,6 +954,12 @@ static __attribute__((noinline)) void compute_stage_2(uint32_t par)
         .n_lines = E_LINES, .n_heads = CE_HEADS, .n_hub = A1_NHUB,
         .n_span = CE_N_SPAN, .win = CE_WIN_SPANS, .d_model = CE_D_MODEL, .d_head = CE_D_HEAD,
     };
+    // OP table 1.9a
+    static const gsm_args_t gsm = {
+        .s = X_BUF + A1_SG, .a = X_BUF + A1_AG,
+        .n_pairs = E_PAIRS, .n_rows = A1_QR, .n_keys = E_KP,
+        .n_span = CE_N_SPAN, .n_probe = CE_N_WIN, .win = CE_WIN_SPANS,
+    };
     CE_REGION {   // OP table 1.1 LN
         layernorm_parallel_2x4_f16vec(z, X_BUF + A1_H, E_RS_ROWS, CE_D_MODEL, cid, nt);
         flex_intra_cluster_sync();
@@ -1009,7 +1024,7 @@ static __attribute__((noinline)) void compute_stage_2(uint32_t par)
         flex_intra_cluster_sync();   // S_g, A_span, A_hub, V_g complete
     }
     CE_REGION {   // OP table 1.9a GSM
-        softmax_parallel_2x4_f16vec(X_BUF + A1_SG, X_BUF + A1_AG, E_PAIRS * A1_QR, E_KP, cid, nt);
+        celere_gsm_f16(&gsm, cid, nt);
         flex_intra_cluster_sync();
     }
     CE_REGION {   // OP table 1.10a GAV
@@ -1052,6 +1067,11 @@ static __attribute__((noinline)) void compute_stage_3(uint32_t par)
         .a_span = X_BUF + A2_ASPAN, .a_hub = X_BUF + A2_AHUB,
         .n_lines = E_LINES, .n_heads = CE_HEADS, .n_hub = A2_NHUB,
         .n_span = CE_N_SPAN, .win = CE_WIN_SPANS, .d_model = CE_D_MODEL, .d_head = CE_D_HEAD,
+    };
+    static const gsm_args_t gsm = {
+        .s = X_BUF + A2_SG, .a = X_BUF + A2_AG,
+        .n_pairs = E_PAIRS, .n_rows = A2_QR, .n_keys = E_KP,
+        .n_span = CE_N_SPAN, .n_probe = 0u, .win = CE_WIN_SPANS,
     };
     CE_REGION {   // OP table 2.1 LN
         layernorm_parallel_2x4_f16vec(z, X_BUF + A2_H, E_ALL_ROWS, CE_D_MODEL, cid, nt);
@@ -1130,7 +1150,7 @@ static __attribute__((noinline)) void compute_stage_3(uint32_t par)
         flex_intra_cluster_sync();   // S_g, A_span, A_hub and V_g complete
     }
     CE_REGION {   // OP table 2.9a GSM
-        softmax_parallel_2x4_f16vec(X_BUF + A2_SG, X_BUF + A2_AG, E_PAIRS * A2_QR, E_KP, cid, nt);
+        celere_gsm_f16(&gsm, cid, nt);
         flex_intra_cluster_sync();
     }
     CE_REGION {   // OP table 2.10a GAV
@@ -1255,7 +1275,7 @@ static __attribute__((noinline)) void compute_stage_5(uint32_t par, uint32_t ite
         flex_intra_cluster_sync();
     }
     CE_REGION {   // OP table H.3 GELU
-        gelu_f16(X_BUF + S5_H, S5_HX_N, cid, nt);
+        gelu_f16(X_BUF + S5_H, S5_GELU_AT(1u), cid, nt);
         flex_intra_cluster_sync();
     }
 
@@ -1280,21 +1300,29 @@ static __attribute__((noinline)) void compute_stage_5(uint32_t par, uint32_t ite
             redmule_asynch_parallel(X_BUF + S5_H + t * S5_TILE_X, W_BUF + S5_W_HO, out, S5_Y_M, CE_C_HID, CE_C_OUT,
                                     GEMM, false, 0);
         }
+        // GELU of the next tile's rows, under this tile's GEMM
+        if (t + 1u < CE_S5_TILES) {
+            CE_REGION {   // OP table H.3 GELU
+                gelu_f16(X_BUF + S5_H + S5_GELU_AT(t + 1u), S5_GELU_AT(t + 2u) - S5_GELU_AT(t + 1u), cid, nt);
+            }
+        }
 #if CE_S5_DBUF
-        volatile uint32_t *go = (volatile uint32_t *)(X_BUF + S5_GO);
         if (flex_is_dm_core()) {
             CE_REGION {   // OP table H.5 OUT
                 flex_dma_async_wait_all();
-                for (uint32_t c = 0; c < nt; c += NUM_CORES_PER_TILE)
-                    go[c * BANKING_FACTOR] = g + 1u;
             }
         }
-        CE_REGION {   // OP table H.4 HO
-            if (t + 1u < CE_S5_TILES) {
-                while (go[(cid & ~(NUM_CORES_PER_TILE - 1u)) * BANKING_FACTOR] != g + 1u)
-                    mempool_wait(64);
-                repeat_f16p_local(W_BUF + S5_B_H, X_BUF + S5_OUT + ((g + 1u) & 1u) * S5_OUT_N, 1u, CE_C_OUT, S5_Y_ROWS, cid);
-            } else {
+        if (t + 1u < CE_S5_TILES) {
+            // a TE host can leave this barrier early, when its TE ends, so the TE host cores sit out of the fill
+            CE_REGION {   // OP table H.5 OUT
+                flex_intra_cluster_sync();
+            }
+            CE_REGION {   // OP table H.4 HO
+                repeat_f16p_tlocal(W_BUF + S5_B_H, X_BUF + S5_OUT + ((g + 1u) & 1u) * S5_OUT_N, 1u, CE_C_OUT, S5_Y_ROWS, cid,
+                                   NUM_CORES / NUM_REDMULE_TILES, 0u);
+            }
+        } else {
+            CE_REGION {   // OP table H.1 HXS
                 repeat_f16p_local(W_BUF + S5_B_X, ys, 1u, CE_C_HID, S5_XS_M, cid);
             }
         }
@@ -1342,6 +1370,8 @@ int main(void)
         celere_fill_rows_f16(X_BUF + A1_QG, NULL, CE_D_HEAD, E_PAIRS * A1_QR);
         celere_fill_rows_f16(X_BUF + A1_KT, NULL, CE_D_HEAD, E_PAIRS * E_KP);
         celere_fill_rows_f16(X_BUF + A1_VG, NULL, CE_D_HEAD, E_PAIRS * E_KP);
+        // A_g at 0: 1.9a writes the live weights only
+        celere_fill_rows_f16(X_BUF + A1_AG, NULL, 16u, E_PAIRS * A1_QR * E_KP / 16u);
         flex_intra_cluster_sync();
         probe_consts(mempool_get_core_id(), mempool_get_core_count());
         flex_intra_cluster_sync();
@@ -1353,6 +1383,7 @@ int main(void)
         celere_fill_rows_f16(X_BUF + A2_QG, NULL, CE_D_HEAD, E_PAIRS * A2_QR);
         celere_fill_rows_f16(X_BUF + A2_KT, NULL, CE_D_HEAD, E_PAIRS * E_KP);
         celere_fill_rows_f16(X_BUF + A2_VG, NULL, CE_D_HEAD, E_PAIRS * E_KP);
+        celere_fill_rows_f16(X_BUF + A2_AG, NULL, 16u, E_PAIRS * A2_QR * E_KP / 16u);
         flex_intra_cluster_sync();
     }
     if (stage == STAGE_4) {
