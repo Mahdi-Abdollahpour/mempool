@@ -194,7 +194,7 @@ _Static_assert(CE_C % CE_LINE == 0u, "a patch row is not whole 64 B lines");
 #define CE_WIN_ALL      (CE_NL * CE_N_WIN * CE_C)                 // summary patches
 #define CE_ZR_ALL       (CE_NL * CE_N_SPAN * CE_D_MODEL)          // span tokens
 #define CE_ZS_ALL       (CE_NL * CE_N_WIN * CE_D_MODEL)           // summary tokens (or one probe family)
-#define CE_HPRB_ALL     (CE_N_EL * CE_N_PRB * CE_RUN)             // head input, PRB rows
+#define CE_HPRB_ALL     (CE_NL * CE_N_SPAN * CE_C)                // head input, PRB rows in span order, padding PRBs included
 #define CE_HSUM_ALL     (CE_N_EL * CE_NSUM_HR * CE_RUN)           // head input, summary rows
 #define CE_OUT_ALL      (CE_N_EL * CE_N_PRB * CE_C_OUT)           // estimate
 
@@ -352,7 +352,7 @@ _Static_assert(CE_C % CE_LINE == 0u, "a patch row is not whole 64 B lines");
 #define A2_B_O          (A2_W_WO + CE_D_MODEL * CE_D_MODEL)       // b_o, after W_o: z takes it before 2.12 adds onto it (OP table 2.12)
 
 // == stage 4: FFN and patch decoder (block D) ===================================
-// X_BUF: [ Z | BASE: X, S | H | F1 | head input: PRB rows, summary rows | b_dec rows ]
+// X_BUF: [ Z | BASE: X, S | H | F1 | b_dec rows ]
 #define S4_LINES        (CE_NL / CE_S4_LANES)                     // lines a lane
 #define S4_EL           (CE_N_EL / CE_S4_LANES)                   // antenna elements a lane
 #define S4_R_ROWS       (S4_LINES * CE_N_SPAN)                    // span rows
@@ -362,17 +362,13 @@ _Static_assert(CE_C % CE_LINE == 0u, "a patch row is not whole 64 B lines");
 #define S4_XB_N         (S4_R_ROWS * CE_C)                          // X, the lane's span patches from LPDDR, [S4_R_ROWS][CE_C] (OP table D.6)
 #define S4_WIN_N        (CE_WIN_ALL / CE_S4_LANES)                // the lane's summary patches from LPDDR (OP table D.6)
 #define S4_BASE_N       (S4_ROWS * CE_C)                          // the decoder residual [X | S] [S4_ROWS][CE_C] (OP table D.6, D.7)
-#define S4_HPRB_N       (S4_EL * CE_N_PRB * CE_RUN)               // head input, PRB rows [S4_EL][CE_N_PRB][CE_RUN] (OP table D.9)
-#define S4_HSUM_N       (S4_EL * CE_NSUM_HR * CE_RUN)             // head input, summary rows [S4_EL][CE_NSUM_HR][CE_RUN] (OP table D.9)
 #define S4_Z            0u                                        // the lattice [R | S] [S4_ROWS][CE_D_MODEL]; the landing zone, with its twin at + X_ELEMS
-#define S4_XB           CE_RUP(S4_Z + S4_M * CE_D_MODEL, CE_BANK_ROW)   // the decoder residual BASE = [X | S], X first, past the pad rows D.4 writes on z, on a row of banks for the local axpy (OP table D.6)
-#define S4_WIN          (S4_XB + S4_XB_N)                         // S, right after X, so BASE is one tensor (OP table D.6)
+#define S4_XB           CE_RUP(S4_Z + S4_M * CE_D_MODEL, CE_BANK_ROW)   // the decoder residual BASE = [X | S], X first, past the pad rows D.4 writes on z, on a row of banks for the local axpy (OP table D.6, sent by D.10)
+#define S4_WIN          (S4_XB + S4_XB_N)                         // S, right after X, so BASE is one tensor (OP table D.6, sent by D.10)
 #define S4_H            (S4_WIN + CE_RUP(S4_WIN_N, CE_LINE))      // layernorm output H [S4_M][CE_D_MODEL], right after BASE: it also takes the pad rows of D.7 (OP table D.1, read by D.2)
 #define S4_F1           CE_RUP(S4_H + S4_M * CE_D_MODEL, CE_BANK_ROW)     // FFN hidden [S4_M][CE_FFN], GELU in place, on a row of banks so D.3 stays local (OP table D.2, D.3, read by D.4)
-#define S4_BLK          (S4_F1 + CE_RUP(S4_M * CE_FFN, CE_LINE))          // head input, PRB rows [antenna element][CE_N_PRB][CE_RUN] (OP table D.9, sent by D.10)
-#define S4_BLK_S        (S4_BLK + S4_HPRB_N)                              // head input, summary rows [antenna element][CE_NSUM_HR][CE_RUN], right after (OP table D.9, sent by D.10)
 // TODO: a bias add kernel, so b_dec needs one row instead of S4_BDEC
-#define S4_BDEC         CE_RUP(S4_BLK_S + CE_RUP(S4_HSUM_N, CE_LINE), CE_BANK_ROW)   // b_dec repeated over the rows, set once, on a row of banks for the local axpy (OP table D.7)
+#define S4_BDEC         CE_RUP(S4_F1 + CE_RUP(S4_M * CE_FFN, CE_LINE), CE_BANK_ROW)  // b_dec repeated over the rows, set once, on a row of banks for the local axpy (OP table D.7)
 #define S4_END          (S4_BDEC + S4_BASE_N)                                         // end of the stage 4 map
 // W_BUF: [ LN | W_1 | W_2 | W_dec ]
 #define S4_W_LN         0u                                        // layernorm gamma, beta (OP table D.1)
@@ -384,9 +380,11 @@ _Static_assert(CE_C % CE_LINE == 0u, "a patch row is not whole 64 B lines");
 #define S4_B_DEC        (S4_W_DEC + CE_D_MODEL * CE_C)            // b_dec + b_2 W_dec, after W_dec; b_2 folds in as only D.7 reads the FFN output (OP table D.c)
 
 // == stage 5: Doppler head (block H) ============================================
-// X_BUF: [ x_in | h | OUT[0] | OUT[1] | go ]
+// X_BUF: [ x_in | h | OUT[0] | OUT[1] ]
 #define S5_EL           (CE_N_EL / CE_S5_LANES)                   // antenna elements a lane
-#define S5_XR_M         (S5_EL * CE_N_PRB)                        // PRB rows (OP table H.1)
+#define S5_LINES        (CE_NL / CE_S5_LANES)                     // lines a lane
+#define S5_LINE_ROWS    (CE_N_SPAN * CE_SPAN_PRBS * CE_TILE_EL)   // PRB rows of a line, [span][PRB of the span][antenna element]; its padding PRBs are its last rows
+#define S5_XR_M         (S5_LINES * S5_LINE_ROWS)                 // PRB rows in span order, padding PRBs included (OP table H.1)
 #define S5_XS_M         (S5_EL * CE_NSUM_HR)                      // summary rows (OP table H.1)
 #define S5_X_N          ((S5_XR_M + S5_XS_M) * CE_RUN)            // elements of the head input that arrives from stage 4
 #define S5_HX_N         (S5_XR_M * CE_C_HID)                      // elements of h for the PRB rows [S5_XR_M][CE_C_HID] (OP table H.2, H.3)
@@ -397,7 +395,8 @@ _Static_assert(CE_C % CE_LINE == 0u, "a patch row is not whole 64 B lines");
 #define S5_GELU_AT(t)   ((t) == 0u ? 0u : (t) >= CE_S5_TILES ? S5_HX_N : CE_RUP((t) * S5_TILE_X, CE_BANK_ROW))   // start of GELU part t, on a row of banks: part 0 before H.4, part t + 1 under tile t (OP table H.3)
 #define S5_OUT_N        CE_RUP(S5_Y_M * CE_C_OUT, CE_LINE)        // one OUT buffer, a tile's estimate sized [S5_Y_M][CE_C_OUT] (OP table H.4)
 #define S5_NBUF         (CE_S5_DBUF ? 2u : 1u)                    // OUT buffers
-#define S5_TILE_B       (S5_Y_ROWS * CE_C_OUT * CE_BYTES)         // the real rows of a tile, what one drain sends to LPDDR (OP table H.5)
+#define S5_LINE_B       (CE_N_PRB * CE_TILE_EL * CE_C_OUT * CE_BYTES)   // the estimate of a line: its rows before the padding (OP table H.5)
+#define S5_TILE_B       (S5_Y_ROWS / S5_LINE_ROWS * S5_LINE_B)    // the real rows of a tile, what one drain sends to LPDDR (OP table H.5)
 #define S5_X            0u                                        // the head input x_in; the landing zone, with its twin at + X_ELEMS
 #define S5_H            CE_RUP(S5_X + S5_X_N, CE_BANK_ROW)        // hidden layer h [PRB rows | summary rows][CE_C_HID], on a row of banks so H.2 and H.3 stay local (OP table H.1 to H.3, read by H.4)
 #define S5_OUT          (S5_H + CE_RUP(S5_H_N, CE_LINE))          // OUT[0], with OUT[1] right after (OP table H.4, read by H.5)
@@ -506,6 +505,10 @@ _Static_assert(E_RS_N % CE_LINE == 0u && S4_Z_N % CE_LINE == 0u
                && S5_X_N % CE_LINE == 0u, "inbound shares are not whole DMA lines"); //TODO
 
 _Static_assert(S5_XR_M % CE_S5_TILES == 0u, "stage 5: the tiles must split the PRB rows evenly");
+_Static_assert(S5_XR_M % NUM_REDMULE_TILES == 0u, "stage 5: the TEs must split the PRB rows evenly");
+_Static_assert(S5_Y_ROWS % S5_LINE_ROWS == 0u, "stage 5: a tile must be whole lines");
+_Static_assert((2u * NUM_BANKS) % (CE_SPAN_PRBS * CE_TILE_EL * CE_C_HID) == 0u,
+               "stage 5: H.2 needs the rows of a span to divide a row of banks");
 _Static_assert(CE_RUP((CE_S5_TILES - 1u) * S5_TILE_X, CE_BANK_ROW) <= S5_HX_N, "stage 5: the GELU parts must stay in order");
 _Static_assert(NUM_CORES / NUM_REDMULE_TILES >= 2u, "stage 5: repeat_f16p_tlocal needs skip_stride >= 2");
 
@@ -639,8 +642,8 @@ static const xfer_t STAGE_XFER[10] = {
     { CE_ZS_ALL * CE_BYTES,   (A1_Z + E_ROW_LL * CE_D_MODEL) * CE_BYTES,   (A2_Z + E_ROW_LL * CE_D_MODEL) * CE_BYTES },         // stage 2: local probes
     { CE_ZR_ALL * CE_BYTES,   A2_Z * CE_BYTES,                             S4_Z * CE_BYTES },                                   // stage 3: span rows
     { CE_ZS_ALL * CE_BYTES,   (A2_Z + E_ROW_S * CE_D_MODEL) * CE_BYTES,    (S4_Z + S4_R_ROWS * CE_D_MODEL) * CE_BYTES },        // stage 3: summary rows
-    { CE_HPRB_ALL * CE_BYTES, S4_BLK * CE_BYTES,                           S5_X * CE_BYTES },                                   // stage 4: head input, PRB rows
-    { CE_HSUM_ALL * CE_BYTES, S4_BLK_S * CE_BYTES,                         (S5_X + S5_XR_M * CE_RUN) * CE_BYTES },              // stage 4: head input, summary rows
+    { CE_HPRB_ALL * CE_BYTES, S4_XB * CE_BYTES,                            S5_X * CE_BYTES },                                   // stage 4: head input, PRB rows
+    { CE_HSUM_ALL * CE_BYTES, S4_WIN * CE_BYTES,                           (S5_X + S5_XR_M * CE_RUN) * CE_BYTES },              // stage 4: head input, summary rows
 };
 
 // stage s sends the entries STAGE_XFER_FIRST[s] to STAGE_XFER_FIRST[s + 1] - 1
@@ -1175,7 +1178,7 @@ static __attribute__((noinline)) void compute_stage_3(uint32_t par)
     }
 }
 
-// Stage 4, FFN and patch decoder (OP table rows D.1 to D.9)
+// Stage 4, FFN and patch decoder (OP table rows D.1 to D.7)
 static __attribute__((noinline)) void compute_stage_4(uint32_t par, uint32_t lane)
 {
     uint32_t cid = mempool_get_core_id();
@@ -1216,35 +1219,6 @@ static __attribute__((noinline)) void compute_stage_4(uint32_t par, uint32_t lan
         wait_redmule();
         flex_intra_cluster_sync();
     }
-    CE_REGION {   // OP table D.9 BLK
-        static const perm_level_t lb[] = {       // span rows, whole spans
-            { CE_TILE_V,          CE_RUN,                       CE_N_PRB * CE_RUN },                // e_v
-            { CE_TILE_H,          CE_TILE_V * CE_RUN,           CE_TILE_V * CE_N_PRB * CE_RUN },    // e_h
-            { CE_SPAN_PRBS,       CE_TILE_EL * CE_RUN,          CE_RUN },                           // PRB of the span
-            { CE_N_SPAN - (CE_CROP ? 1u : 0u), CE_C,            CE_SPAN_PRBS * CE_RUN },            // span
-            { S4_LINES,           CE_N_SPAN * CE_C,             CE_TILE_EL * CE_N_PRB * CE_RUN },   // line
-        };
-        static const perm_level_t ls[] = {       // summary rows
-            { CE_TILE_V,          CE_RUN,                       CE_NSUM_HR * CE_RUN },
-            { CE_TILE_H,          CE_TILE_V * CE_RUN,           CE_TILE_V * CE_NSUM_HR * CE_RUN },
-            { CE_SPAN_PRBS,       CE_TILE_EL * CE_RUN,          CE_RUN },
-            { CE_N_WIN,           CE_C,                         CE_SPAN_PRBS * CE_RUN },
-            { S4_LINES,           CE_N_WIN * CE_C,              CE_TILE_EL * CE_NSUM_HR * CE_RUN },
-        };
-        permute_f16p(X_BUF + S4_XB, X_BUF + S4_BLK, CE_RUN, lb, 5u, cid, nt);
-#if CE_CROP
-        static const perm_level_t lt[] = {       // the last span: its PRBs that are not cropped
-            { CE_TILE_V,          CE_RUN,                       CE_N_PRB * CE_RUN },
-            { CE_TILE_H,          CE_TILE_V * CE_RUN,           CE_TILE_V * CE_N_PRB * CE_RUN },
-            { CE_SPAN_PRBS - CE_CROP, CE_TILE_EL * CE_RUN,      CE_RUN },
-            { S4_LINES,           CE_N_SPAN * CE_C,             CE_TILE_EL * CE_N_PRB * CE_RUN },
-        };
-        permute_f16p(X_BUF + S4_XB + (CE_N_SPAN - 1u) * CE_C, X_BUF + S4_BLK + (CE_N_SPAN - 1u) * CE_SPAN_PRBS * CE_RUN,
-                     CE_RUN, lt, 4u, cid, nt);
-#endif
-        permute_f16p(X_BUF + S4_WIN, X_BUF + S4_BLK_S, CE_RUN, ls, 5u, cid, nt);
-        flex_intra_cluster_sync();
-    }
 }
 
 // Stage 5, Doppler head (OP table rows H.1 to H.5).
@@ -1259,7 +1233,8 @@ static __attribute__((noinline)) void compute_stage_5(uint32_t par, uint32_t ite
         redmule_synch_parallel(x + S5_XR_M * CE_RUN, W_BUF + S5_W_HS, ys, S5_XS_M, CE_RUN, CE_C_HID, GEMM, false, 0);
     }
     CE_REGION {   // OP table H.2 HP
-        celere_fill_wterm_f16(ys, X_BUF + S5_H, S5_EL, CE_N_PRB, CE_WIN_SPANS * CE_SPAN_PRBS, CE_SPAN_PRBS, CE_C_HID);
+        // a span's rows as one row: each span takes the summary rows of its window
+        celere_fill_wterm_f16(ys, X_BUF + S5_H, S5_LINES, CE_N_SPAN, CE_WIN_SPANS, 1u, CE_SPAN_PRBS * CE_TILE_EL * CE_C_HID);
         flex_intra_cluster_sync();
     }
     CE_REGION {   // OP table H.1 HXS
@@ -1339,8 +1314,9 @@ static __attribute__((noinline)) void compute_stage_5(uint32_t par, uint32_t ite
         }
         if (flex_is_dm_core()) {
             CE_REGION {   // OP table H.5 OUT
-                flex_dma_async_2d(hbm_north(hbm_node, LPDDR_OUTPUT_OFFSET + t * TILE_OUT_BYTES),
-                                  (uint64_t)(uintptr_t)out, TILE_OUT_BYTES, TILE_OUT_BYTES, TILE_OUT_BYTES, 1u);
+                // each line of the tile, as it sits in L1, up to its padding PRBs
+                flex_dma_async_2d(hbm_north(hbm_node, LPDDR_OUTPUT_OFFSET + t * TILE_OUT_BYTES), (uint64_t)(uintptr_t)out,
+                                  S5_LINE_B, S5_LINE_B, S5_LINE_ROWS * CE_C_OUT * CE_BYTES, S5_Y_ROWS / S5_LINE_ROWS);
             }
         }
     }
