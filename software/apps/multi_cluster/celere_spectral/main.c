@@ -11,6 +11,10 @@
 //   stage 4  FFN and patch decoder      CE_S4_LANES lanes
 //   stage 5  Doppler head               CE_S5_LANES lanes
 
+// Row ids (e.g. F.4, 1.8a, H.4, ...) are the rows of the OP table in:
+// Mahdi Abdollahpour, PhD thesis, "EFFICIENT AND SCALABLE NEURAL BASEBAND PROCESSING FOR THE 5G NR UPLINK", 
+// 2026, university of Bologna
+
 #include "flex_runtime.h"
 #include "flex_dma_pattern.h"
 #include "builtins_v2.h"
@@ -25,9 +29,6 @@
 // ==== knobs, sizes, L1 maps and checks =======================================
 //
 // Every size, offset and table entry of the app is a name computed here from a few knobs.
-// Row ids (F.4, 1.8a, H.4, ...) are the rows of the OP table in:
-// Mahdi Abdollahpour, PhD thesis, "EFFICIENT AND SCALABLE NEURAL BASEBAND PROCESSING FOR THE 5G NR UPLINK", 
-// 2026, university of Bologna
 
 // model: the received grid
 #ifndef CE_N_PRB
@@ -80,7 +81,6 @@
 #endif
 
 // mapping: clusters per stage
-// Stage 1: front end | 2: attention stage 1 | 3: attention stage 2 | 4: FFN + decoder | 5: Doppler head. 
 // Stages 1 to 4 parallelize on lattice lines (CE_NL), stage 5 the antenna elements (CE_N_EL) --> each lane count divides CE_NL.
 #ifndef CE_S1_LANES
 #define CE_S1_LANES     2u     // front end
@@ -139,7 +139,7 @@
 #define CE_LPDDR_NORTH  4u     // north LPDDR nodes: the estimate
 #endif
 
-// ==== integer helpers (all used only at compile time) ======================================
+// ==== integer helpers (used only at compile time) ======================================
 #define CE_CDIV(a, b)     (((a) + (b) - 1u) / (b))   // a/b, rounding up
 #define CE_RUP(a, b)      (CE_CDIV(a, b) * (b))      // a rounded up to a multiple of b
 #define CE_MAX(a, b)      ((a) > (b) ? (a) : (b))
@@ -150,7 +150,6 @@
 #define CE_GRP_COPY       (CE_BANK_ROW / NUM_GROUPS)    // from one group's banks to the next
 
 // ==== the network built from the knobs ====================================
-
 // frequency spans and windows of one line
 #define CE_F            (CE_N_PRB * CE_SC_PER_PRB)                // subcarriers
 #define CE_SPAN_SC      (CE_SPAN_PRBS * CE_SC_PER_PRB)            // subcarriers a span
@@ -231,8 +230,7 @@ _Static_assert(CE_C % CE_LINE == 0u, "a patch row is not whole 64 B lines");
 //
 // Inside a stage the lattice rows are ordered by family, then line:
 //   [ spans R: line, span | summaries S: line, window | global probes Lg | local probes Ll ]
-// so every family of every line is contiguous, and each hand-off transfer is a few plain
-// copies (one per family).
+// so every family of every line is contiguous
 
 // == stage 1: front end (block F) ===============================================
 #define S1_LINES        (CE_NL / CE_S1_LANES)                     // lines a lane
@@ -244,6 +242,10 @@ _Static_assert(CE_C % CE_LINE == 0u, "a patch row is not whole 64 B lines");
 #define S1_FAN          (CE_ENC_LANES / CE_S1_LANES)              // S2 lanes a lane feeds, one hand-off leg each (OP table F.7)
 #define S1_J0_M         CE_RUP((S1_FAN - 1u) * (S1_XR_ROWS / S1_FAN), ARCH_REDMULE_HEIGHT * NUM_REDMULE_TILES)   // GEMM rows of the first embedding job: the span tokens of all S2 lanes but the last, round up to whole TE blocks
 #define S1_WIN_N        (S1_XS_ROWS * CE_C)                       // elements of the summary patches
+#define S1_PTH          (S1_LINES / CE_T_V)                       // (p, t_h) of a lane, one F.1 leg each
+#define S1_PTH_B        (CE_ST_TH * CE_PER_EL * CE_BYTES)         // the input of one (p, t_h)
+#define S1_ZR_B         (CE_ZR_ALL * CE_BYTES / CE_ENC_LANES)     // the span tokens of one S2 lane, one F.7 leg
+#define S1_ZS_B         (CE_ZS_ALL * CE_BYTES / CE_ENC_LANES)     // the summary tokens of one S2 lane, one F.7 leg
 // X_BUF: [ IN | X: span patches, summary patches | Z: span tokens, summary tokens ]
 #define S1_IN           0u                                        // start of the model input of this lane (OP table F.1)
 #define S1_X            (S1_IN + CE_RUP(S1_IN_N, CE_LINE))        // the patch matrix [span | summary] (OP table F.2, F.3)
@@ -440,6 +442,7 @@ enum { CE_W_ELEMS = CE_RUP(CE_MAX3(CE_MAX(S1_W_END, A1_W_END), CE_MAX(A2_W_END, 
 #define S5_BASE_CID     (S4_BASE_CID + CE_S4_LANES + CE_S4_PAD)
 #define N_CLUSTERS      (S5_BASE_CID + CE_S5_LANES)               // cids the pipeline occupies
 #define S1_NODES        CE_NODES(CE_S1_LANES, CE_LPDDR_SOUTH)     // nodes a lane
+#define S1_PTH_NODE     (S1_PTH / S1_NODES)                       // (p, t_h) a node holds, one F.1 leg each
 #define S1_SHARERS      CE_SHARERS(CE_S1_LANES, CE_LPDDR_SOUTH)
 #define S4_NODES        CE_NODES(CE_S4_LANES, CE_LPDDR_SOUTH)
 #define S4_SHARERS      CE_SHARERS(CE_S4_LANES, CE_LPDDR_SOUTH)   // lanes a node
@@ -487,6 +490,8 @@ _Static_assert(CE_D_MODEL % 16u == 0u && S1_Z % 16u == 0u && S1_W_TT % 2u == 0u,
 _Static_assert(CE_ENC_LANES % CE_S1_LANES == 0u && S1_XR_ROWS % S1_FAN == 0u && S1_J0_M <= S1_XR_ROWS
                && S1_J0_M % NUM_REDMULE_TILES == 0u && (S1_TOK_M - S1_J0_M) % NUM_REDMULE_TILES == 0u,
                "F.4, F.7: the first job holds span rows only, and both jobs split evenly over the TEs");
+_Static_assert(S1_PTH % S1_NODES == 0u && S1_PTH_NODE * S1_PTH_B == LP_IN_B,
+               "F.1: a node holds whole (p, t_h), one leg each");
 _Static_assert(A1_QKV % 16u == 0u && A1_SG % 16u == 0u && A1_UG % 16u == 0u
                && A2_QKV % 16u == 0u && A2_SG % 16u == 0u && A2_UG % 16u == 0u
                && A1_W_GB % 2u == 0u && A2_W_GB % 2u == 0u && A1_B_O % 2u == 0u && A2_B_O % 2u == 0u,
@@ -556,7 +561,7 @@ _Static_assert(CE_WIN_SPANS == GSM_NEAR && CE_N_SPAN >= GSM_NEAR,
                "1.9a, 2.9a: a query keeps the spans of one window, and the band holds them");
 
 // CE_REGION { ... } marks a benchmarck region
-// set CE_BENCH=1 
+// set CE_BENCH=1 to enable benchmark regions 
 
 #if CE_BENCH
 #define CE_REGION  mempool_start_benchmark(); \
@@ -785,7 +790,7 @@ static __fp16 W_BUF[W_ELEMS] __attribute__((aligned(NUM_BANKS * sizeof(int32_t))
 
 
 
-// ==== utils ===============================================
+// ==== inline utils ===============================================
 // Starts G GEMMs at once
 static inline void redmule_grouped_start(__fp16 *X, __fp16 *W, __fp16 *Y,
                                          uint32_t M, uint32_t N, uint32_t P,
@@ -793,7 +798,7 @@ static inline void redmule_grouped_start(__fp16 *X, __fp16 *W, __fp16 *Y,
 {
     uint32_t te   = mempool_get_redmule_id();
     uint32_t n_te = mempool_get_redmule_count();
-    if (te < n_te) {
+    if (te < n_te) { // 16 host cores each configure its own TE
         uint32_t m = M / n_te;                  // rows a TE
         uint32_t g = te / (n_te / groups);      // the product this TE works on
         unsigned int x = (unsigned int)(X + te * m * N);
@@ -805,16 +810,6 @@ static inline void redmule_grouped_start(__fp16 *X, __fp16 *W, __fp16 *Y,
         mempool_wait(10);
         hwpe_trigger_job();
     }
-}
-
-
-static inline void redmule_grouped_parallel(__fp16 *X, __fp16 *W, __fp16 *Y,
-                                            uint32_t M, uint32_t N, uint32_t P,
-                                            uint32_t groups, uint32_t w_step)
-{
-    redmule_grouped_start(X, W, Y, M, N, P, groups, w_step);
-    wait_redmule();
-    mempool_barrier(mempool_get_core_count());
 }
 
 // The global probes' rows of Q_g, K_g, V_g, after the spans, the same in every item (OP table 1.cp)
@@ -850,17 +845,6 @@ static inline void probe_reset(__fp16 *dst, const __fp16 *e, uint32_t cid, uint3
         d[i] = s[(i / row_w) / E_S_ROWS * row_w + i % row_w];
 }
 
-// legs k0 to k1 - 1 of stage 1's hand-off entry e, one per S2 lane, sent from compute_stage_1 (OP table F.7)
-static void push_s1_legs(uint32_t lane, uint32_t par, uint32_t e, uint32_t k0, uint32_t k1)
-{
-    const xfer_t *x = &STAGE_XFER[STAGE_XFER_FIRST[STAGE_1] + e];
-    uint32_t own = x->bytes / CE_ENC_LANES;
-    uint32_t dst = (uint32_t)(uintptr_t)X_BUF + par * XPAR_B + x->dst_off;
-    for (uint32_t k = k0; k < k1; k++)
-        dma_2d((uint64_t)remote_cid(S2_BASE_CID + lane * S1_FAN + k, dst),
-               (uint64_t)(uintptr_t)X_BUF + x->src_off + k * own, own);
-}
-
 // ==== per-cluster compute: one function per stage ============================
 
 
@@ -872,13 +856,12 @@ static __attribute__((noinline)) void compute_stage_1(uint32_t par, uint32_t lan
     uint32_t node = lane * S1_NODES;           // the lane's first south node, of its S1_NODES
 
 
-    if (flex_is_dm_core())   // OP table F.1 IN
-        for (uint32_t n = 0; n < S1_NODES; n++)
-            dma_2d((uint64_t)(uintptr_t)(X_BUF + S1_IN) + n * LP_IN_B, hbm_south(node + n, LP_IN_OFF), LP_IN_B);
+    if (flex_is_dm_core())   // OP table F.1 IN (one chunk)
+        dma_2d((uint32_t)(X_BUF + S1_IN), hbm_south(node, LP_IN_OFF), S1_PTH_B);
 
     CE_REGION {   // OP table F.5 TT
         // under F.1: the tokens start from b_e + t_R and b_e + t_S (already in l1 W_buff), and F.4 adds onto them
-        // the DM core sits out, busy with F.1
+        // the DM core sits out of the kernel, busy with F.1
         repeat_f16p_tlocal(W_BUF + S1_W_TT, X_BUF + S1_Z, 1u, CE_D_MODEL, S1_XR_ROWS, cid, NUM_CORES, NUM_CORES - 1u);
         repeat_f16p_tlocal(W_BUF + S1_W_TT + CE_D_MODEL, X_BUF + S1_ZS, 1u, CE_D_MODEL, S1_TOK_M - S1_XR_ROWS, cid,
                            NUM_CORES, NUM_CORES - 1u);
@@ -886,16 +869,32 @@ static __attribute__((noinline)) void compute_stage_1(uint32_t par, uint32_t lan
     flex_intra_cluster_sync();   // the other cores waits for the input
 
 
-    CE_REGION {   // OP table F.2 PAT
-        static const perm_level_t lv[] = {
-            { CE_TILE_V,          CE_ST_EV * CE_PER_EL,     CE_RUN },                           // e_v
-            { CE_TILE_H,          CE_ST_EH * CE_PER_EL,     CE_TILE_V * CE_RUN },               // e_h
-            { CE_SPAN_PRBS,       CE_RUN,                   CE_TILE_EL * CE_RUN },              // PRB of the span
-            { CE_N_SPAN,          CE_SPAN_SC * CE_RE,       CE_C },                             // span
-            { CE_T_V,             CE_ST_TV * CE_PER_EL,     CE_N_SPAN * CE_C },                 // t_v
-            { S1_LINES / CE_T_V,  CE_ST_TH * CE_PER_EL,     CE_T_V * CE_N_SPAN * CE_C },        // (p, t_h)
-        };
-        permute_f16p(X_BUF + S1_IN, X_BUF + S1_X, CE_RUN, lv, 6u, cid, nt);
+    // patchify as a data permute(OP table F.2)
+    static const perm_level_t lv[] = {
+        { CE_TILE_V,          CE_ST_EV * CE_PER_EL,     CE_RUN },                           // e_v
+        { CE_TILE_H,          CE_ST_EH * CE_PER_EL,     CE_TILE_V * CE_RUN },               // e_h
+        { CE_SPAN_PRBS,       CE_RUN,                   CE_TILE_EL * CE_RUN },              // PRB of the span
+        { CE_N_SPAN,          CE_SPAN_SC * CE_RE,       CE_C },                             // span
+        { CE_T_V,             CE_ST_TV * CE_PER_EL,     CE_N_SPAN * CE_C },                 // t_v
+    };
+
+    // F.2 runs one chunk (already in) (p, t_h) behind F.1
+    for (uint32_t g = 1; g < S1_PTH; g++) {
+        if (flex_is_dm_core())   // OP table F.1 IN (one chunk)
+            dma_2d((uint32_t)(X_BUF + S1_IN) + g * S1_PTH_B,
+                   hbm_south(node + g / S1_PTH_NODE, LP_IN_OFF + g % S1_PTH_NODE * S1_PTH_B), S1_PTH_B);
+        CE_REGION {   // OP table F.2 PAT the ready chunk
+            // under F.1, the DM core sits out
+            if (!flex_is_dm_core())
+                permute_f16p(X_BUF + S1_IN + (g - 1u) * CE_ST_TH * CE_PER_EL,
+                             X_BUF + S1_X + (g - 1u) * CE_T_V * CE_N_SPAN * CE_C, CE_RUN, lv, 5u, cid, nt - 1u);
+        }
+        flex_intra_cluster_sync();
+    }
+
+    CE_REGION {   // OP table F.2 PAT (last chunk)
+        permute_f16p(X_BUF + S1_IN + (S1_PTH - 1u) * CE_ST_TH * CE_PER_EL,
+                     X_BUF + S1_X + (S1_PTH - 1u) * CE_T_V * CE_N_SPAN * CE_C, CE_RUN, lv, 5u, cid, nt);
         flex_intra_cluster_sync();
     }
 
@@ -912,30 +911,39 @@ static __attribute__((noinline)) void compute_stage_1(uint32_t par, uint32_t lan
                     CE_N_SPAN, CE_N_WIN, CE_WIN_SPANS, CE_C, cid % per, per);
     }
 
-    if (flex_is_dm_core())   // OP table F.6 OUT, under F.4
+    if (flex_is_dm_core())   // OP table F.6 OUT (to LPDDR), under F.4
         for (uint32_t n = 0; n < S1_NODES; n++)
-            dma_2d(hbm_south(node + n, LP_IN_OFF),  (uint64_t)(uintptr_t)(X_BUF + S1_X) + n * LP_IN_B,    LP_IN_B);
+            dma_2d(hbm_south(node + n, LP_IN_OFF),  (uint32_t)(X_BUF + S1_X) + n * LP_IN_B,    LP_IN_B);
 
-    CE_REGION {   // OP table F.4 EMB
+    CE_REGION {   // OP table F.4 EMB (intra-cluster barrier)
         wait_redmule();
         flex_intra_cluster_sync();
     }
 
-    if (flex_is_dm_core()) {   // OP table F.6 OUT and F.7, under F.4
+    if (flex_is_dm_core()) {   // OP table F.6 OUT (to LPDDR, later to be used in residual connection) and F.7, under F.4
         for (uint32_t n = 0; n < S1_NODES; n++)
-            dma_2d(hbm_south(node + n, LP_WIN_OFF), (uint64_t)(uintptr_t)(X_BUF + S1_WIN) + n * LP_WIN_B, LP_WIN_B);
-        push_s1_legs(lane, par, 0u, 0u, S1_FAN - 1u);
+            dma_2d(hbm_south(node + n, LP_WIN_OFF), (uint32_t)(X_BUF + S1_WIN) + n * LP_WIN_B, LP_WIN_B);
+        // the span tokens of the S2 lanes but the last, one leg each
+        for (uint32_t k = 0; k < S1_FAN - 1u; k++)
+            dma_2d((uint64_t)remote_cid(S2_BASE_CID + lane * S1_FAN + k, (uint32_t)(X_BUF + A1_Z) + par * XPAR_B),
+                   (uint32_t)(X_BUF + S1_Z) + k * S1_ZR_B, S1_ZR_B);
     }
 
     CE_REGION {   // OP table F.4 EMB
-        // second job: the other rows, the summary rows with them
+        // second job on TEs: the rest of the rows embeding, the summary rows with them
         redmule_synch_parallel(X_BUF + S1_X + S1_J0_M * CE_C, W_BUF + S1_W_EMB, X_BUF + S1_Z + S1_J0_M * CE_D_MODEL,
                                S1_TOK_M - S1_J0_M, CE_C, CE_D_MODEL, GEMM, false, 0);
     }
-
+    // redmule_synch_parallel already has a barrier
     if (flex_is_dm_core()) {   // OP table F.7
-        push_s1_legs(lane, par, 0u, S1_FAN - 1u, S1_FAN);
-        push_s1_legs(lane, par, 1u, 0u, S1_FAN);
+        // the span tokens of the last S2 lane
+        dma_2d((uint64_t)remote_cid(S2_BASE_CID + lane * S1_FAN + S1_FAN - 1u, (uint32_t)(X_BUF + A1_Z) + par * XPAR_B),
+               (uint32_t)(X_BUF + S1_Z) + (S1_FAN - 1u) * S1_ZR_B, S1_ZR_B);
+        // the summary tokens, one leg each S2 lane
+        for (uint32_t k = 0; k < S1_FAN; k++)
+            dma_2d((uint64_t)remote_cid(S2_BASE_CID + lane * S1_FAN + k,
+                                        (uint32_t)(X_BUF + A1_Z + E_ROW_S * CE_D_MODEL) + par * XPAR_B),
+                   (uint32_t)(X_BUF + S1_ZS) + k * S1_ZS_B, S1_ZS_B);
     }
 }
 
@@ -971,22 +979,22 @@ static __attribute__((noinline)) void compute_stage_2(uint32_t par)
         redmule_asynch_parallel(X_BUF + A1_H, W_BUF + A1_W_QKV, X_BUF + A1_QKV, A1_H_M, CE_D_MODEL, CE_D_QKV, GEMM, false, 0);
     }
     CE_REGION {   // OP table 1.8a GQK
-        // the logits start from the bias, one copy a line
+        // the logits(TEs output) start from the bias, one copy a line
         repeat_f16p_local(W_BUF + A1_W_GB, X_BUF + A1_SG, 1u, CE_HEADS * A1_QR * E_KP, E_LINES, cid);
     }
-    CE_REGION {   // OP table 1.10a GAV
+    CE_REGION {   // OP table 1.10a GAV zero fill the TEs output
         celere_fill_rows_f16(X_BUF + A1_UG, NULL, CE_D_HEAD, E_PAIRS * A1_QR);
     }
     CE_REGION {   // OP table 1.12 WO
-        // z is not read again before 1.12 adds onto it: b_o into the span and summary rows, e_P + b_o into the probe rows
-        axpy_f16vecp_local_unrolled8(0x3C00u, X_BUF + A1_BO, z, E_RS_N);
-        probe_reset(z + E_ROW_LG * CE_D_MODEL, W_BUF + A1_W_PE, cid, nt);
+        axpy_f16vecp_local_unrolled8(0x3C00u, X_BUF + A1_BO, z, E_RS_N);    // span and summary rows: z += b_o (1.c)
+        probe_reset(z + E_ROW_LG * CE_D_MODEL, W_BUF + A1_W_PE, cid, nt);   // probe rows: overwritten with e_g + b_o, e_l + b_o (1.cp) for 1.12 GEMM
     }
     CE_REGION {   // OP table 1.2 QKV
         wait_redmule();
         flex_intra_cluster_sync();
     }
     CE_REGION {   // OP table 1.3 SPLIT
+        // no op
     }
     CE_REGION {   // OP table 1.6 ROPE
         static const perm_level_t lq[] = {
@@ -1004,7 +1012,7 @@ static __attribute__((noinline)) void compute_stage_2(uint32_t par)
         // Q_g, K_g^T complete before the TEs read them
         flex_intra_cluster_sync();
     }
-    CE_REGION {   // OP table 1.6 ROPE, stand-in
+    CE_REGION {   // OP table 1.6 ROPE, stand-in wait TODO: write the actual RoPE kernel and have a barrier after
         mempool_wait(A1_ROPE_WAIT);
     }
     CE_REGION {   // OP table 1.8a GQK
@@ -1022,19 +1030,21 @@ static __attribute__((noinline)) void compute_stage_2(uint32_t par)
         };
         permute_f16p(X_BUF + A1_QKV + 2u * CE_D_MODEL, X_BUF + A1_VG, CE_D_HEAD, lv, 3u, cid, nt);
     }
-    CE_REGION {   // OP table 1.8a GQK
+    CE_REGION {   // OP table 1.8a GQK barrier
         wait_redmule();
         flex_intra_cluster_sync();   // S_g, A_span, A_hub, V_g complete
     }
-    CE_REGION {   // OP table 1.9a GSM
+    CE_REGION {   // OP table 1.9a GSM: softmax only the valid logits
         celere_gsm_f16(&gsm, cid, nt);
         flex_intra_cluster_sync();
     }
     CE_REGION {   // OP table 1.10a GAV
-        redmule_grouped_parallel(X_BUF + A1_AG, X_BUF + A1_VG, X_BUF + A1_UG, E_PAIRS * A1_QR, E_KP, CE_D_HEAD,
-                                 E_PAIRS, E_KP * CE_D_HEAD);
+        redmule_grouped_start(X_BUF + A1_AG, X_BUF + A1_VG, X_BUF + A1_UG, E_PAIRS * A1_QR, E_KP, CE_D_HEAD,
+                              E_PAIRS, E_KP * CE_D_HEAD);
+        wait_redmule();
+        flex_intra_cluster_sync();
     }
-    CE_REGION {   // OP table 1.11 LAV, stand-in
+    CE_REGION {   // OP table 1.11 LAV, stand-in TODO: write the kernel 
         mempool_wait(A1_LAV_WAIT);
         flex_intra_cluster_sync();
     }
@@ -1043,7 +1053,7 @@ static __attribute__((noinline)) void compute_stage_2(uint32_t par)
         redmule_asynch_parallel(X_BUF + A1_U, W_BUF + A1_W_WO, z, A1_WO_M, CE_D_MODEL, CE_D_MODEL, GEMM, false, 0);
     }
     CE_REGION {   // OP table 1.2 QKV
-        // the next item's q|k|v start from 0: 1.11 was their last reader
+        // the next item's q|k|v start from 0: 1.11 was its last reader
         celere_fill_rows_f16(X_BUF + A1_QKV, NULL, CE_D_QKV, A1_H_M);
     }
     CE_REGION {   // OP table 1.12 WO
@@ -1157,8 +1167,10 @@ static __attribute__((noinline)) void compute_stage_3(uint32_t par)
         flex_intra_cluster_sync();
     }
     CE_REGION {   // OP table 2.10a GAV
-        redmule_grouped_parallel(X_BUF + A2_AG, X_BUF + A2_VG, X_BUF + A2_UG, E_PAIRS * A2_QR, E_KP, CE_D_HEAD,
-                                 E_PAIRS, E_KP * CE_D_HEAD);
+        redmule_grouped_start(X_BUF + A2_AG, X_BUF + A2_VG, X_BUF + A2_UG, E_PAIRS * A2_QR, E_KP, CE_D_HEAD,
+                              E_PAIRS, E_KP * CE_D_HEAD);
+        wait_redmule();
+        flex_intra_cluster_sync();
     }
     CE_REGION {   // OP table 2.11 LAV, stand-in
         mempool_wait(A2_LAV_WAIT);
@@ -1189,7 +1201,7 @@ static __attribute__((noinline)) void compute_stage_4(uint32_t par, uint32_t lan
         flex_intra_cluster_sync();
     }
     if (flex_is_dm_core())   // OP table D.6 BASE, under D.2
-        lpddr_pull(STAGE_4, lane, (uint64_t)(uintptr_t)X_BUF);
+        lpddr_pull(STAGE_4, lane, (uint32_t)X_BUF);
     CE_REGION {   // OP table D.2 FF1
         redmule_synch_parallel(X_BUF + S4_H, W_BUF + S4_W_FF1, X_BUF + S4_F1, S4_M, CE_D_MODEL, CE_FFN, GEMM, false, 0);
     }
@@ -1315,7 +1327,7 @@ static __attribute__((noinline)) void compute_stage_5(uint32_t par, uint32_t ite
         if (flex_is_dm_core()) {
             CE_REGION {   // OP table H.5 OUT
                 // each line of the tile, as it sits in L1, up to its padding PRBs
-                flex_dma_async_2d(hbm_north(hbm_node, LPDDR_OUTPUT_OFFSET + t * TILE_OUT_BYTES), (uint64_t)(uintptr_t)out,
+                flex_dma_async_2d(hbm_north(hbm_node, LPDDR_OUTPUT_OFFSET + t * TILE_OUT_BYTES), (uint32_t)out,
                                   S5_LINE_B, S5_LINE_B, S5_LINE_ROWS * CE_C_OUT * CE_BYTES, S5_Y_ROWS / S5_LINE_ROWS);
             }
         }
@@ -1330,7 +1342,7 @@ int main(void)
     uint32_t lane    = (cid < N_CLUSTERS) ? CID_LANE [cid] : 0u;
 
     uint32_t phase   = stage - 1u;   // first active step
-    const uint32_t buf_off = (uint32_t)(uintptr_t)X_BUF;
+    const uint32_t buf_off = (uint32_t)X_BUF;
 
     flex_barrier_xy_init();
     flex_global_barrier_xy();
@@ -1397,7 +1409,7 @@ int main(void)
                         flex_dma_async_wait_all();
                     }
                 }
-                uint64_t out = (uint64_t)(uintptr_t)X_BUF + (uint64_t)(par * STAGE_SRC_PAR[stage]) * XPAR_B;
+                uint64_t out = (uint32_t)X_BUF + (uint64_t)(par * STAGE_SRC_PAR[stage]) * XPAR_B;
                 // stage 1 hands off inside compute_stage_1, under its embedding
                 if (stage > STAGE_1 && stage < N_STAGES && STAGE_TILES[stage] == 1u)
                     push_to_next(stage, lane, buf_off + par * XPAR_B, out);
