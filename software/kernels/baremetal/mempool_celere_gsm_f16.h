@@ -300,7 +300,7 @@ celere_gsm_f16(const gsm_args_t *a, uint32_t core_id, uint32_t num_cores) {
   const uint32_t dw = (a->n_rows - n_q) * a->n_keys;
   const __fp16 *const end = a->s + a->n_pairs * a->n_rows * a->n_keys;
   // A_g is this many bytes on from S_g
-  const uintptr_t d = (uintptr_t)a->a - (uintptr_t)a->s;
+  const uint32_t d = (uint32_t)a->a - (uint32_t)a->s;
   uint32_t q = core_id - p * n_q;
   const __fp16 *rs = a->s + (p * a->n_rows + q) * a->n_keys;
   if (rs >= end) {
@@ -317,8 +317,8 @@ celere_gsm_f16(const gsm_args_t *a, uint32_t core_id, uint32_t num_cores) {
     GSM_LOAD;
     GSM_EXP;
     GSM_INV;
-    __fp16 *const os = (__fp16 *)((uintptr_t)ps + d);
-    __fp16 *const oq = (__fp16 *)((uintptr_t)pp + d);
+    __fp16 *const os = (__fp16 *)((uint32_t)ps + d);
+    __fp16 *const oq = (__fp16 *)((uint32_t)pp + d);
     __fp16 *const ow = os - m, *const oe = ow + ((0u - m) & 11u);
     // the next row, while fdiv.s runs; past the end it is not used
     q += dq;

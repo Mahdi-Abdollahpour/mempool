@@ -608,8 +608,8 @@ int main()
     // stage s works on item m at step m + s - 1
     uint32_t phase   = stage - 1u;
     // buffer addresses, the same in every cluster: a producer writes a peer's L1 with its own
-    const uint32_t x_off = (uint32_t)(uintptr_t)X_BUF;
-    const uint32_t y_off = (uint32_t)(uintptr_t)Y_BUF;
+    const uint32_t x_off = (uint32_t)X_BUF;
+    const uint32_t y_off = (uint32_t)Y_BUF;
 
     flex_barrier_xy_init();
     flex_global_barrier_xy();
@@ -635,8 +635,8 @@ int main()
                 // the cores wait for this item's input off LPDDR
                 if (flex_is_dm_core())
                     lpddr_move(stage, lane, 0u, item,
-                               (uint64_t)(uintptr_t)X_BUF,
-                               (uint64_t)(uintptr_t)Y_BUF, par);
+                               (uint32_t)X_BUF,
+                               (uint32_t)Y_BUF, par);
                 flex_intra_cluster_sync();
             }
             switch (stage) {
@@ -647,12 +647,12 @@ int main()
             }
             // the LPDDR legs out, then the boundary this stage feeds
             if (flex_is_dm_core()) {
-                lpddr_move(stage, lane, 1u, item, (uint64_t)(uintptr_t)X_BUF,
-                           (uint64_t)(uintptr_t)Y_BUF, par);
+                lpddr_move(stage, lane, 1u, item, (uint32_t)X_BUF,
+                           (uint32_t)Y_BUF, par);
                 if (stage == STAGE_1)
-                    push_qkv (lane, x_off, (uint64_t)(uintptr_t)Y_BUF, par);
+                    push_qkv (lane, x_off, (uint32_t)Y_BUF, par);
                 else if (stage == STAGE_2)
-                    push_attn(lane, y_off, (uint64_t)(uintptr_t)Y_BUF, par);
+                    push_attn(lane, y_off, (uint32_t)Y_BUF, par);
             }
         }
         flex_global_barrier_xy();
